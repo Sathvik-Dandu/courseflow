@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CourseFlow</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="5.4" fill="#0E2F33" stroke="#224D52" stroke-width=".8"/><path d="M17.5 14.92A6.23 6.23 0 1 1 17.5 9.08" fill="none" stroke="#F2B33D" stroke-width="2.44" stroke-linecap="round"/><path d="M9.84 8.48v7.04L15.52 12z" fill="#E8F1EE"/></svg>
+    <span class="brand">CourseFlow</span>
+  </header>
+
+  <!-- ======================= Course (same settings as the panel on the course page) -->
+  <section class="pane">
+    <div class="readout"><div class="num" id="num">2<small>&times;</small></div><div class="rd"><div class="status" id="cstatus" role="status">Ready</div><div class="bar"><i id="cbar"></i></div></div></div>
+    <div class="seg" id="seg" role="group" aria-label="Playback speed"></div>
+    <label class="row"><span>Auto-play next lesson</span><span class="sw"><input type="checkbox" id="autoNext"><span></span></span></label>
+    <label class="row" title="Marks each finished lesson as read / complete"><span>Auto-mark as read</span><span class="sw"><input type="checkbox" id="autoMark"><span></span></span></label>
+    <label class="row" title="Udemy: quizzes and assignments are left for you"><span>Skip quizzes &amp; assignments <em>Udemy</em></span><span class="sw"><input type="checkbox" id="skipQuiz"><span></span></span></label>
+    <label class="row"><span>Mute video</span><span class="sw"><input type="checkbox" id="muted"><span></span></span></label>
+    <button class="go" id="go">Start</button>
+    <p class="note">Same controls as the panel on your course page.</p>
+  </section>
+</div>
+<script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+{
+  "manifest_version": 3,
+  "name": "CourseFlow",
+  "version": "2.7.0",
+  "description": "Plays course videos at up to 32x, keeps them running in the background and moves from lesson to lesson on its own (TCS Xplore and Udemy).",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "CourseFlow",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.tcsion.com/*",
+        "*://*.tcs-itontap.com/*"
+      ],
+      "js": [
+        "keep-playing.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN",
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": [
+        "*://*.tcsion.com/*",
+        "*://*.tcs-itontap.com/*"
+      ],
+      "js": [
+        "engine.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://*.udemy.com/*"
+      ],
+      "js": [
+        "keep-playing.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": [
+        "*://*.udemy.com/*"
+      ],
+      "js": [
+        "engine.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "short_name": "CourseFlow"
+}
