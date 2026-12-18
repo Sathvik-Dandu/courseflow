@@ -4,6 +4,7 @@
    2. ignores pause() calls the page makes while you are away (tab hidden, or browser window not focused),
    3. presses play again at once if the video still gets paused while you are away,
    4. resumes anything that was paused while you were away as soon as you come back.
+   5. holds the CourseFlow speed while it is running, against players that keep setting their own.
    A pause you make yourself (a click or key press in the last 1.5 s) is always respected. */
 (function () {
   'use strict';
@@ -77,11 +78,35 @@
     });
   }
 
-  document.addEventListener('play', function (e) { if (e.target instanceof HTMLMediaElement) e.target.__cfUserPaused = false; }, true);
-  document.addEventListener('pause', function (e) {
+  var seen = new WeakSet();                                  // events already handled (they can reach us twice)
+  function onMedia(e) {
     var v = e.target;
-    if (!(v instanceof HTMLMediaElement) || !v.isConnected || nearEnd(v)) return;
+    if (seen.has(e) || !(v instanceof HTMLMediaElement)) return;
+    seen.add(e);
+    if (e.type === 'play') { v.__cfUserPaused = false; return; }
+    if (!v.isConnected || nearEnd(v)) return;
     if (!away()) { if (userActing()) v.__cfUserPaused = true; return; }
     play(v);
-  }, true);
+  }
+  document.addEventListener('play', onMedia, true);
+  document.addEventListener('pause', onMedia, true);
+  // Also listen on each element the page plays: inside web components, or after a page rewrites its document, the two above hear nothing.
+  var realPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () {
+    this.addEventListener('play', onMedia); this.addEventListener('pause', onMedia);
+    return realPlay.apply(this, arguments);
+  };
+
+  /* ---- 5. hold the speed while CourseFlow runs (engine.js puts data-cf-run on the page; it sets the speed from its own
+     world, which this does not touch). The page reads back the speed it asked for, so it has nothing to fight. ---- */
+  function running() { var h = document.documentElement; return !!h && h.hasAttribute('data-cf-run'); }
+  ['playbackRate', 'defaultPlaybackRate'].forEach(function (prop) {
+    var d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, prop), asked = new WeakMap();
+    if (!d || !d.set) return;
+    Object.defineProperty(HTMLMediaElement.prototype, prop, {
+      configurable: true, enumerable: d.enumerable,
+      get: function () { return running() ? (asked.has(this) ? asked.get(this) : 1) : d.get.call(this); },
+      set: function (x) { if (running() && isFinite(x)) { asked.set(this, +x); return; } asked.delete(this); d.set.call(this, x); }
+    });
+  });
 })();

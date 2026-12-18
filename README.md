@@ -11,7 +11,7 @@ A Chrome extension that plays Udemy course videos at up to 32x, keeps them playi
 - **Auto-play next lesson.** Opens the next lecture when the current one ends.
 - **Auto-mark as read.** Ticks the lecture's completion box in the course sidebar when a video ends or a reading lesson has been shown.
 - **Reading lessons.** Shown for 8 seconds and scrolled to the end before moving on.
-- **Quizzes and assignments are left to you.** CourseFlow skips past them, or stops at them if you turn that switch off. It never answers, submits or marks them complete.
+- **Quizzes and assignments are left to you.** With **Skip quizzes & assignments** on, CourseFlow moves past them so you can do them all at the end; with it off, it stops at them. It never answers, submits or marks them complete. If you start one yourself, it pauses.
 - **Copy question and options.** Copies the question on screen as plain text. It does not look up or show an answer.
 
 ## Install

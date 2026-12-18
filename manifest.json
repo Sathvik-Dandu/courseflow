@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CourseFlow",
-  "version": "2.7.0",
+  "version": "2.9.0",
   "description": "Plays course videos at up to 32x, keeps them running in the background and moves from lesson to lesson on its own (TCS Xplore and Udemy).",
   "icons": {
     "16": "icons/icon16.png",
@@ -46,7 +46,9 @@
         "engine.js"
       ],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     },
     {
       "matches": [
@@ -71,5 +73,8 @@
       "run_at": "document_idle"
     }
   ],
-  "short_name": "CourseFlow"
+  "short_name": "CourseFlow",
+  "background": {
+    "service_worker": "background.js"
+  }
 }

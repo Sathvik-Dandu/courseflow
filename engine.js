@@ -3,9 +3,10 @@
  *
  * Runs in every frame of the course site (the video, the Mark-as-read control and the NEXT button may live in
  * different frames). Frames talk to each other only through chrome.storage:
- *   kvp_settings  {running, startedAt, speed, muted, autoNext, autoMark, collapsed}
- *   kvp_v         {state: 'playing' | 'ended', at, pct}      written by the frame that holds the video
- *   kvp_s         {text, kind, pct, at}                      what the panel shows
+ *   kvp_settings    {speed, muted, autoNext, autoMark, skipQuiz, collapsed}   shared by all tabs
+ *   kvp_run_<tab>   time Start was pressed, or 0                               each tab runs and stops on its own
+ *   kvp_v_<tab>     {state: 'playing' | 'ended' | 'assessment', at, pct, key}   written by the frame that holds the lesson
+ *   kvp_s_<tab>     {text, kind, pct, at}                                      what the panel shows
  * The panel itself is drawn only in the top frame.
  */
 (function () {
@@ -15,17 +16,18 @@
 
   var IS_TOP = window === window.top;
   var IS_UDEMY = /(^|\.)udemy\.com$/i.test(location.hostname);
-  var DEFAULTS = { running: false, startedAt: 0, speed: 2, muted: true, autoNext: true, autoMark: true, skipQuiz: true, articleSecs: 8, collapsed: false };
-  var SWITCHES = IS_UDEMY ? ['autoNext', 'autoMark', 'skipQuiz', 'muted'] : ['autoNext', 'autoMark', 'muted'];
+  var DEFAULTS = { speed: 2, muted: true, autoNext: true, autoMark: true, skipQuiz: true, articleSecs: 8, collapsed: false };
+  var SWITCHES = ['autoNext', 'autoMark', 'skipQuiz', 'muted'];
   var SPEEDS = [1, 2, 4, 8, 16, 32];
   var MAX_RATE = 16;                            // Chrome refuses playbackRate above 16; faster speeds also skip ahead
   var RUN_LIMIT_MS = 6 * 3600 * 1000;           // a forgotten "running" switch expires after 6 hours
   var TICK_MS = 500;
+  var VIDEO_EVENTS = ['pause', 'ended', 'ratechange', 'loadedmetadata', 'emptied'];
 
   var S = Object.assign({}, DEFAULTS);
   var busV = null;                              // latest video state from any frame
   var busS = null;                              // latest status line
-  var st = { video: null, lastNav: 0, lastMark: 0, markTries: 0, doneKey: '', noMarkAt: 0, lastV: '', lastVAt: 0, lastStatus: '', blockedPlay: false, path: '', since: 0, noNext: 0 };
+  var st = { video: null, lastNav: 0, lastMark: 0, markTries: 0, doneKey: '', noMarkAt: 0, lastV: '', lastVAt: 0, lastStatus: '', blockedPlay: false, path: '', since: 0, noNext: 0, skipKey: '', skipTries: 0, stuckAt: 0 };
   var storage = (window.chrome && chrome.storage && chrome.storage.local) || null;
   var onPanel = function () {};
 
@@ -35,6 +37,28 @@
     S = Object.assign(S, patch);
     if (storage) { try { storage.set({ kvp_settings: S }); } catch (e) { /* extension reloaded */ } }
   }
+  var TAB = 'x', run = 0;                        // this tab's id and when Start was pressed (0 = stopped)
+  function setRun(on) {
+    run = on ? Date.now() : 0;
+    if (storage) { var o = {}; o['kvp_run_' + TAB] = run; try { storage.set(o); } catch (e) { /* extension reloaded */ } }
+    sync();
+  }
+
+  /** Follows Start / Stop: a steady clock from the background worker while running, and a mark on the page that
+      tells keep-playing.js to hold the speed against the player's own changes. */
+  var clock = null;
+  function sync() {
+    var on = isRunning(), html = document.documentElement;
+    if (html && html.hasAttribute('data-cf-run') !== on) { if (on) html.setAttribute('data-cf-run', ''); else html.removeAttribute('data-cf-run'); }
+    if (on && !clock) {
+      try {
+        clock = chrome.runtime.connect({ name: 'cf:clock' });
+        clock.onMessage.addListener(function () { soonTick(); });
+        clock.onDisconnect.addListener(function () { void chrome.runtime.lastError; clock = null; });
+      } catch (e) { clock = null; }
+    } else if (!on && clock) { try { clock.disconnect(); } catch (e) { /* ignore */ } clock = null; }
+  }
+
   var lastPut = {};
   function put(key, value) {
     if (!storage) return;
@@ -42,7 +66,7 @@
     var now = Date.now();
     if (key === 'kvp_v' && lastPut[key] && lastPut[key].sig === sig && now - lastPut[key].at < 2000) return;   // heartbeat, not every tick
     lastPut[key] = { sig: sig, at: now };
-    var o = {}; o[key] = value;
+    var o = {}; o[key + '_' + TAB] = value;
     try { storage.set(o); } catch (e) { /* extension reloaded */ }
   }
   function report(text, kind, pct) {
@@ -52,7 +76,7 @@
     var s = { text: text, kind: kind || 'info', pct: pct == null ? null : pct, at: Date.now() };
     busS = s; put('kvp_s', s); onPanel();
   }
-  function isRunning() { return !!S.running && Date.now() - (S.startedAt || 0) < RUN_LIMIT_MS; }
+  function isRunning() { return run > 0 && Date.now() - run < RUN_LIMIT_MS; }
 
   /* ---------------- page helpers ---------------- */
 
@@ -64,13 +88,36 @@
   function textOf(el) { return String(el.innerText || el.textContent || '').trim(); }
   function all(sel) { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
 
+  var WORK = '(assessment|assignment|quiz|coding exercise|practice test|test|exam|exercise)';
+  var WORK_BUTTON = new RegExp('^(start|begin|resume|retake|attempt|submit|upload)\\s+(the\\s+|your\\s+)?' + WORK + '$', 'i');
+  function buttonLabel(e) { return String(e.value && e.tagName === 'INPUT' ? e.value : e.textContent || '').replace(/\s+/g, ' ').trim(); }
+
+  /** An assessment, quiz or assignment page of the TCS player. */
   function isAssessment() {
+    if (all('button, [role="button"], input[type="button"], input[type="submit"], a[class*="btn" i], a[class*="button" i]').some(function (e) { return visible(e) && WORK_BUTTON.test(buttonLabel(e)); })) return true;
     var t = String((document.body && document.body.innerText) || '').toUpperCase();
     return t.indexOf('START ASSESSMENT') >= 0 || t.indexOf('ATTEMPTS TAKEN') >= 0 || t.indexOf('PASSING MARKS') >= 0 || t.indexOf('MY ATTEMPTS') >= 0;
   }
 
+  /** Videos inside web components, which a plain page search does not see. Looked up at most every 2 s. */
+  var shadow = { at: 0, list: [] };
+  function shadowVideos() {
+    if (Date.now() - shadow.at < 2000) return shadow.list.filter(function (v) { return v.isConnected; });
+    var out = [];
+    (function walk(root) {
+      Array.prototype.forEach.call(root.querySelectorAll('*'), function (e) {
+        var r = null;
+        try { r = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(e) : e.shadowRoot; } catch (x) { /* not a possible host */ }
+        if (r && e.id !== 'kvp-root') { out = out.concat(Array.prototype.slice.call(r.querySelectorAll('video'))); walk(r); }
+      });
+    })(document);
+    shadow = { at: Date.now(), list: out };
+    return out;
+  }
+
   function findVideo() {
     var vs = all('video');
+    if (!vs.length) vs = shadowVideos();
     if (!vs.length) return null;
     return vs.filter(visible)[0] || vs[0];
   }
@@ -191,8 +238,11 @@
   function boost(v) {
     if (v.__cfBoost) return;
     v.__cfBoost = true;
+    // on the video itself: these reach us even inside a web component or a frame whose document was rewritten
+    VIDEO_EVENTS.forEach(function (t) { v.addEventListener(t, soonTick); });
     var last = v.currentTime;
     v.addEventListener('timeupdate', function () {
+      if (isRunning() && Date.now() - tickAt > 1000) soonTick();   // a playing video keeps reporting even if every timer is slowed
       var now = v.currentTime, d = now - last;
       last = now;
       if (!isRunning() || S.speed <= MAX_RATE || v.paused || v.seeking || d <= 0 || d > 4) return;
@@ -229,22 +279,35 @@
 
   function lessonState(ownState) {
     if (ownState) return ownState;
-    if (busV && Date.now() - busV.at < 5000) return busV.state;
+    if (busV && Date.now() - busV.at < 8000) return busV.state;
     return 'none';                                   // no video anywhere: a text lesson
+  }
+
+  /** Other sites shown in a large frame on this page: the extension is not allowed into those. */
+  function outsideHosts() {
+    return all('iframe').filter(function (f) { var r = f.getBoundingClientRect(); return r.width > 250 && r.height > 120; })
+      .map(function (f) { try { return new URL(f.src).protocol.indexOf('http') === 0 ? new URL(f.src).hostname : ''; } catch (e) { return ''; } })
+      .filter(function (h) { return h && !/(^|\.)(tcsion|tcs-itontap)\.com$/i.test(h); });
   }
 
   var BOOT = Date.now();
   function controller(ownState) {
     var ctl = findMarkControl();
     var next = findNext();
-    if (!ctl && !next) return;                       // this frame has nothing to control
     var ls = lessonState(ownState);
+    if (ls !== 'assessment') st.stuckAt = 0;
+    if (!ctl && !next && !(IS_TOP && ls === 'assessment')) return;   // this frame has nothing to control
+    if (ls === 'assessment') {                       // shown in another frame of this page
+      if (busV.at > st.lastNav + 3000) { skipAssessment(next, busV.key || ''); return; }
+      ls = 'none';                                   // sent by the page we are just leaving
+    }
     if (ls === 'playing') return;                    // wait for the video to finish
     var key = ownState ? ((st.video && st.video.currentSrc) || '') : ((busV && busV.key) || '');
     if (ls === 'ended' && key && key === st.doneKey && Date.now() - st.lastNav < 15000) return;   // still the previous lesson's video
     if (ls === 'none') {                             // a text lesson, or a video that has not loaded yet: give it time
       var left = Math.ceil(S.articleSecs - (Date.now() - Math.max(BOOT, st.lastNav)) / 1000);
-      if (left > 0) { report('Checking the lesson… ' + left + 's', 'wait'); return; }
+      var far = outsideHosts()[0];
+      if (left > 0) { report(far ? 'No video here. The lesson is on ' + far + ', which CourseFlow cannot reach.' : 'Checking the lesson… ' + left + 's', far ? 'warn' : 'wait'); return; }
     }
     if (!ctl || ctl.marked === null) {               // not drawn yet, or this lesson has no such switch
       if (!st.noMarkAt) st.noMarkAt = Date.now();
@@ -266,25 +329,72 @@
     if (!S.autoNext) { report('Lesson complete. Press Next when ready.', 'done'); return; }
     if (!next) { report('Lesson complete. Waiting for the NEXT button…', 'wait'); return; }
     if (Date.now() - st.lastNav < 4000) return;
-    st.lastNav = Date.now(); st.doneKey = key; st.markTries = 0; st.noMarkAt = 0;
+    st.doneKey = key;
     report('Opening the next lesson…', 'info');
+    goNext(next);
+  }
+
+  function goNext(next) {
+    st.lastNav = Date.now(); st.markTries = 0; st.noMarkAt = 0;
     st.video = null; busV = null; put('kvp_v', { state: 'none', at: 0, pct: 0 });
     setTimeout(function () { press(next); }, 300);
   }
 
+  /** Tells one assessment page from the next (clock times are left out: they change by themselves). */
+  function assessmentKey() { return location.pathname + location.search + '|' + String((document.body && document.body.innerText) || '').replace(/\d+:\d+(:\d+)?/g, '').replace(/\s+/g, ' ').slice(0, 400); }
+
+  /** Moves past an assessment without starting it or marking it as read: it stays open for you to do later. */
+  function skipAssessment(next, key) {
+    if (!S.autoNext) { report('Assignment left for you. Press Next when ready.', 'done'); return; }
+    var since = Date.now() - st.lastNav;
+    if (since < 4000) return;
+    if (key === st.skipKey && since < 15000) return;                   // the page we just left may still be on show
+    if (!next) {
+      if (!st.stuckAt) st.stuckAt = Date.now();
+      if (Date.now() - st.stuckAt < 15000) { report('Assignment left for you. Looking for the Next button…', 'wait'); return; }
+      st.stuckAt = 0; setRun(false);
+      report('Cannot skip this assignment: there is no Next button to use. It may be the last item, or the course may need it done first.', 'warn');
+      return;
+    }
+    st.stuckAt = 0;
+    st.skipTries = key === st.skipKey ? st.skipTries + 1 : 1;
+    st.skipKey = key;
+    if (st.skipTries > 3) {
+      st.skipTries = 0; st.skipKey = ''; setRun(false);
+      report('Next does not move past this assignment. The course may need it done first.', 'warn');
+      return;
+    }
+    report('Assignment left for you. Opening the next lesson…', 'info');
+    goNext(next);
+  }
+
   function stopForAssessment() {
-    save({ running: false });
+    setRun(false);
     report('Assessment reached. Automation paused. Complete it yourself.', 'warn');
   }
 
   function tick() {
+    sync();
     if (!isRunning()) return;
     if (IS_UDEMY) { udemyTick(); return; }
-    if (isAssessment()) { stopForAssessment(); return; }
+    if (isAssessment()) {
+      if (!S.skipQuiz) { stopForAssessment(); return; }
+      var key = assessmentKey(), next = findNext();
+      put('kvp_v', { state: 'assessment', at: Date.now(), pct: 0, key: key });   // the Next button may be in another frame
+      if (next || IS_TOP) skipAssessment(next, key);
+      return;
+    }
     var v = findVideo();
     var own = v ? handleVideo(v) : null;
     controller(own);
   }
+
+  // You opened an assignment yourself while CourseFlow was running: pause, so it does not move you away from it.
+  document.addEventListener('click', function (e) {
+    if (!e.isTrusted || !isRunning() || !e.target || !e.target.closest) return;
+    var b = e.target.closest('button, a, [role="button"], input[type="button"], input[type="submit"]');
+    if (b && WORK_BUTTON.test(buttonLabel(b))) { setRun(false); report('Paused while you do this one. Press Start to carry on.', 'warn'); }
+  }, true);
 
   /* Chrome slows timers in background tabs to once a second, and to once a minute after five minutes.
      Video and storage events are not slowed, so they also run the engine: a pause, the end of a lesson,
@@ -295,7 +405,7 @@
     tickAt = Date.now(); inTick = true;
     try { tick(); } finally { inTick = false; }
   }
-  ['pause', 'ended', 'ratechange', 'loadedmetadata', 'emptied'].forEach(function (t) {
+  VIDEO_EVENTS.forEach(function (t) {
     document.addEventListener(t, function (e) { if (e.target && e.target.tagName === 'VIDEO') soonTick(); }, true);
   });
 
@@ -382,7 +492,7 @@
     var next = udemyFindNext();
     if (!next) {
       report('Looking for the next lecture…', 'wait');
-      if (++st.noNext > 8) { save({ running: false }); report('Reached the end of the course, or the Next button could not be found.', 'warn'); }
+      if (++st.noNext > 8) { setRun(false); report('Reached the end of the course, or the Next button could not be found.', 'warn'); }
       return;
     }
     st.noNext = 0; st.lastNav = Date.now(); st.video = null;
@@ -477,7 +587,7 @@
     var ctrls = all('button, a, [role="button"]').filter(function (e) { return /next|continue|skip|up next/i.test((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('data-purpose') || '') + ' ' + textOf(e).slice(0, 30)); }).slice(0, 15).map(desc);
     var purposes = {}; all('[data-purpose]').forEach(function (e) { purposes[e.getAttribute('data-purpose').replace(/\d+/g, '#')] = 1; });
     var mark = IS_UDEMY ? null : findMarkControl();
-    return JSON.stringify({ tcs: IS_UDEMY ? null : { markFound: !!mark, marked: mark && mark.marked, markHtml: mark && mark.area ? mark.area.outerHTML.replace(/\s+/g, ' ').replace(/\d{4,}/g, '#').slice(0, 1200) : '', nextFound: !!findNext(), frames: all('iframe').length }, site: location.hostname, path: location.pathname.replace(/\d+/g, '#'), videos: all('video').length, kind: udemyKind(findVideo()), foundNext: !!udemyFindNext(), current: (function () { var c = udemyCurrent(); if (!c) return null; var li = c.item.closest('li') || c.item, b = li.querySelector('[data-purpose="progress-toggle-button"], input[type="checkbox"]'); return { index: c.index, of: c.items.length, box: b ? { purpose: b.getAttribute('data-purpose') || '', checked: !!b.checked, aria: b.getAttribute('aria-label') || '' } : null }; })(), controls: ctrls, dataPurposes: Object.keys(purposes).slice(0, 60) }, null, 1);
+    return JSON.stringify({ tcs: IS_UDEMY ? null : { markFound: !!mark, marked: mark && mark.marked, markHtml: mark && mark.area ? mark.area.outerHTML.replace(/\s+/g, ' ').replace(/\d{4,}/g, '#').slice(0, 1200) : '', nextFound: !!findNext(), frames: all('iframe').length, outside: outsideHosts(), lastVideo: busV, status: busS && busS.text }, site: location.hostname, path: location.pathname.replace(/\d+/g, '#'), videos: all('video').length, kind: udemyKind(findVideo()), foundNext: !!udemyFindNext(), current: (function () { var c = udemyCurrent(); if (!c) return null; var li = c.item.closest('li') || c.item, b = li.querySelector('[data-purpose="progress-toggle-button"], input[type="checkbox"]'); return { index: c.index, of: c.items.length, box: b ? { purpose: b.getAttribute('data-purpose') || '', checked: !!b.checked, aria: b.getAttribute('aria-label') || '' } : null }; })(), controls: ctrls, dataPurposes: Object.keys(purposes).slice(0, 60) }, null, 1);
   }
 
   /* ---------------- panel (top frame only) ---------------- */
@@ -546,13 +656,11 @@
           '<div class="seg" id="seg" role="group" aria-label="Playback speed"></div>' +
           '<label class="row"><span>Auto-play next lesson</span><span class="sw"><input type="checkbox" id="autoNext"><span></span></span></label>' +
           '<label class="row"><span>Auto-mark as read</span><span class="sw"><input type="checkbox" id="autoMark"><span></span></span></label>' +
-          (IS_UDEMY
-            ? '<label class="row"><span>Skip quizzes &amp; assignments</span><span class="sw"><input type="checkbox" id="skipQuiz"><span></span></span></label>'
-            : '') +
+          '<label class="row" title="On: moves past them and leaves them for you to do later. Off: stops there."><span>Skip quizzes &amp; assignments</span><span class="sw"><input type="checkbox" id="skipQuiz"><span></span></span></label>' +
           '<label class="row"><span>Mute video</span><span class="sw"><input type="checkbox" id="muted"><span></span></span></label>' +
           '<button class="go" id="go">Start</button>' +
           '<button class="copy" id="copyq" title="Copies the question and its options so you can paste them into a chat">Copy question and options</button>' +
-          '<div class="note">' + (IS_UDEMY ? 'Quizzes are left for you.' : 'Stops at assessments.') + ' <a href="#" id="info">Copy page info</a></div>' +
+          '<div class="note">' + 'Quizzes and assignments are left for you.' + ' <a href="#" id="info">Copy page info</a></div>' +
         '</div>' +
       '</div>';
     document.body.appendChild(host);
@@ -565,7 +673,7 @@
       seg.appendChild(b);
     });
     SWITCHES.forEach(function (k) { $(k).addEventListener('change', function (e) { var p = {}; p[k] = e.target.checked; save(p); }); });
-    $('go').addEventListener('click', function () { if (isRunning()) { save({ running: false }); report('Stopped.', 'info'); } else { save({ running: true, startedAt: Date.now() }); report('Started…', 'info'); } paint(); });
+    $('go').addEventListener('click', function () { if (isRunning()) { setRun(false); report('Stopped.', 'info'); } else { setRun(true); report('Started…', 'info'); } paint(); });
     $('copyq').addEventListener('click', function () {
       var q = readQuestion();
       if (!q) { report('No question found on this page. Open the question first.', 'warn'); paint(); return; }
@@ -602,24 +710,25 @@
 
   /* ---------------- start up ---------------- */
 
-  function applyStored(items) {
-    if (items && items.kvp_settings) S = Object.assign({}, DEFAULTS, items.kvp_settings);
-    if (items && items.kvp_v) busV = items.kvp_v;
-    if (items && items.kvp_s) busS = items.kvp_s;
-  }
-
   function init() {
     if (!storage) return;
-    storage.get(['kvp_settings', 'kvp_v', 'kvp_s'], function (items) {
-      applyStored(items);
-      buildPanel();
-      setInterval(soonTick, TICK_MS);
-    });
-    if (chrome.storage.onChanged) chrome.storage.onChanged.addListener(function (ch) {
-      if (ch.kvp_settings) { S = Object.assign({}, DEFAULTS, ch.kvp_settings.newValue); onPanel(); }
-      if (ch.kvp_v) { busV = ch.kvp_v.newValue; soonTick(); }
-      if (ch.kvp_s) { busS = ch.kvp_s.newValue; onPanel(); }
-    });
+    var begin = function (id) {
+      if (id != null) TAB = id;
+      var K = { run: 'kvp_run_' + TAB, v: 'kvp_v_' + TAB, s: 'kvp_s_' + TAB };
+      chrome.storage.onChanged.addListener(function (ch) {
+        if (ch.kvp_settings) { S = Object.assign({}, DEFAULTS, ch.kvp_settings.newValue); onPanel(); soonTick(); }
+        if (ch[K.run]) { run = ch[K.run].newValue || 0; sync(); onPanel(); soonTick(); }
+        if (ch[K.v]) { busV = ch[K.v].newValue || null; soonTick(); }
+        if (ch[K.s]) { busS = ch[K.s].newValue || null; onPanel(); }
+      });
+      storage.get(['kvp_settings', K.run, K.v, K.s], function (o) {
+        S = Object.assign({}, DEFAULTS, o.kvp_settings); run = o[K.run] || 0; busV = o[K.v] || null; busS = o[K.s] || null;
+        buildPanel();
+        sync();
+        setInterval(soonTick, TICK_MS);
+      });
+    };
+    try { chrome.runtime.sendMessage({ type: 'cf:tab' }, function (id) { void chrome.runtime.lastError; begin(id); }); } catch (e) { begin(null); }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
